@@ -92,8 +92,14 @@ public interface IWindowHost : IDisposable
     /// <summary>最小化窗口。</summary>
     void Minimize(IntPtr hwnd);
 
+    /// <summary>不阻塞调用线程的最小化。</summary>
+    Task<bool> MinimizeAsync(IntPtr hwnd);
+
     /// <summary>窗口里当前选中的是第几个标签页（-1 = 不知道 / 不是多标签窗口）。</summary>
     int SelectedTab(IntPtr hwnd);
+
+    /// <summary>不阻塞调用线程的标签页查询。</summary>
+    Task<int> SelectedTabAsync(IntPtr hwnd);
 
     /// <summary>Alt+Tab 面板要的卡片列表（含合并信息与图标）。</summary>
     List<AltTabWindowInfo> SnapshotCards();

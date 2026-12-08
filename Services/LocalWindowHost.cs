@@ -99,10 +99,20 @@ internal sealed class LocalWindowHost : IWindowHost
     {
         if (!NativeMethods.IsWindow(hwnd)) return;
 
-        NativeMethods.ShowWindow(hwnd, NativeMethods.SW_MINIMIZE);
+        NativeMethods.ShowWindowAsync(hwnd, NativeMethods.SW_MINIMIZE);
     }
 
+    public Task<bool> MinimizeAsync(IntPtr hwnd)
+        => RunOnActivationThreadAsync(() =>
+        {
+            Minimize(hwnd);
+            return NativeMethods.IsWindow(hwnd);
+        });
+
     public int SelectedTab(IntPtr hwnd) => ExplorerTabs.SelectedIndex(hwnd);
+
+    public Task<int> SelectedTabAsync(IntPtr hwnd)
+        => RunOnActivationThreadAsync(() => SelectedTab(hwnd));
 
     public List<AltTabWindowInfo> SnapshotCards()
     {

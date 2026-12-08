@@ -2555,7 +2555,7 @@ public partial class DockWindow : Window
                 return;
             }
 
-            ToggleTab(visual.Handle, visual.TabIndex);
+            _ = ToggleTabAsync(visual.Handle, visual.TabIndex);
             e.Handled = true;
         };
 
@@ -2694,7 +2694,7 @@ public partial class DockWindow : Window
     /// 窗口已经在我面前、而且点的就是这个标签页 → 最小化整个窗口；
     /// 否则把窗口切到前面来，并切到点的那一个标签页。
     /// </summary>
-    private void ToggleTab(IntPtr hwnd, int tabIndex)
+    private async Task ToggleTabAsync(IntPtr hwnd, int tabIndex)
     {
         if (!NativeMethods.IsWindow(hwnd)) return;
 
@@ -2704,7 +2704,7 @@ public partial class DockWindow : Window
         // 只靠 ① 会漏 —— 任何置顶工具窗（录屏条、输入法状态窗、音量条…）挡在中间都会让 ① 判 false，
         // 用户看到的现象就是"再点一次只是又显示一遍、最小化不了"。
         bool front = IsFrontApplicationWindow(hwnd) || IsFreshForeground(hwnd);
-        bool currentTab = tabIndex < 0 || Host.WindowHost.SelectedTab(hwnd) == tabIndex;
+        bool currentTab = tabIndex < 0 || await Host.WindowHost.SelectedTabAsync(hwnd) == tabIndex;
 
         // 点击行为留一条日志：别的机器上"点了不最小化"时，靠它看清是哪一步判错的
         var zFirst = FindFrontApplicationWindow(IntPtr.Zero, out var zClass);
@@ -2716,13 +2716,17 @@ public partial class DockWindow : Window
 
         if (!NativeMethods.IsIconic(hwnd) && front && currentTab)
         {
-            Host.WindowHost.Minimize(hwnd);
-            Diag($"minimize: 0x{hwnd.ToInt64():X}");
-            SetActiveWindow(IntPtr.Zero);
+            bool ok = await Host.WindowHost.MinimizeAsync(hwnd);
+            if (ok)
+            {
+                Diag($"minimize: 0x{hwnd.ToInt64():X}");
+                SetActiveWindow(IntPtr.Zero);
+            }
+
             return;
         }
 
-        Activate(hwnd, currentTab ? -1 : tabIndex);
+        await ActivateAsync(hwnd, currentTab ? -1 : tabIndex);
     }
 
     /// <summary>
@@ -3145,7 +3149,7 @@ public partial class DockWindow : Window
         {
             if (NativeMethods.IsWindow(visual.Handle) && !NativeMethods.IsIconic(visual.Handle))
             {
-                Host.WindowHost.Minimize(visual.Handle);
+                _ = Host.WindowHost.MinimizeAsync(visual.Handle);
             }
         }));
         menu.Items.Add(MenuSeparator());

@@ -53,12 +53,76 @@ internal sealed class HostRuntime : IDisposable
     private readonly BlockingCollection<string> _keyActions = new();
     private Thread? _keyActionThread;
 
+    /// <summary>
+    /// 窗口激活单独排队。SetForegroundWindow / AttachThreadInput 遇到异常窗口时可能长时间
+    /// 不返回；这条队列只保留最新激活意图，不能占住命名管道读循环和最小化等快速命令。
+    /// </summary>
+    private readonly object _activationGate = new();
+    private readonly AutoResetEvent _activationSignal = new(false);
+    private readonly ActivationIntentTracker _activationIntents = new();
+    private (HostMessage Message, long Version)? _pendingActivation;
+    private Thread? _activationThread;
+
+    internal sealed class ActivationIntentTracker
+    {
+        private readonly object _gate = new();
+        private readonly Dictionary<IntPtr, (long Version, bool Activate)> _latest = new();
+        private long _sequence;
+
+        internal long MarkActivate(IntPtr hwnd)
+        {
+            lock (_gate)
+            {
+                long version = ++_sequence;
+                _latest[hwnd] = (version, true);
+                return version;
+            }
+        }
+
+        internal long MarkMinimize(IntPtr hwnd)
+        {
+            lock (_gate)
+            {
+                long version = ++_sequence;
+                _latest[hwnd] = (version, false);
+
+                if (_latest.Count > 256) _latest.Clear();
+
+                return version;
+            }
+        }
+
+        internal bool IsLatestActivate(IntPtr hwnd, long version)
+        {
+            lock (_gate)
+            {
+                return _latest.TryGetValue(hwnd, out var latest)
+                    && latest.Activate
+                    && latest.Version == version;
+            }
+        }
+
+        internal bool ShouldUndoActivation(IntPtr hwnd, long version)
+        {
+            lock (_gate)
+            {
+                return _latest.TryGetValue(hwnd, out var latest)
+                    && !latest.Activate
+                    && latest.Version != version;
+            }
+        }
+    }
+
+    internal static bool BypassesGuiQueue(string command)
+        => command is HostProtocol.CmdActivate or HostProtocol.CmdMinimize;
+
     public void Run()
     {
         AltTabController.Log($"host: start pid={Environment.ProcessId} elevated={IsElevated()} injected={KeyboardHook.AllowInjected}");
 
         EnsureGuiThread();
         EnsureInspectionThread();
+        EnsureActivationThread();
         StartKeyActionWriter();
 
         _host.SnapshotUpdated += OnSnapshot;
@@ -306,6 +370,132 @@ internal sealed class HostRuntime : IDisposable
         _keyActionThread.Start();
     }
 
+    private void EnsureActivationThread()
+    {
+        if (_activationThread is not null) return;
+
+        _activationThread = new Thread(() =>
+        {
+            NativeMethods.PumpMessages();
+
+            while (!_stop.IsSet)
+            {
+                _activationSignal.WaitOne();
+
+                while (!_stop.IsSet)
+                {
+                    (HostMessage Message, long Version)? work;
+
+                    lock (_activationGate)
+                    {
+                        work = _pendingActivation;
+                        _pendingActivation = null;
+                    }
+
+                    if (work is not { } current) break;
+
+                    HandleActivation(current.Message, current.Version);
+                    NativeMethods.PumpMessages();
+                }
+            }
+        })
+        {
+            IsBackground = true,
+            Name = "ExplorerDock.HostActivate",
+        };
+
+        _activationThread.SetApartmentState(ApartmentState.STA);
+        _activationThread.Start();
+    }
+
+    private void QueueActivation(HostMessage message)
+    {
+        var hwnd = new IntPtr(message.Hwnd);
+        long version = _activationIntents.MarkActivate(hwnd);
+        (HostMessage Message, long Version)? superseded;
+
+        lock (_activationGate)
+        {
+            superseded = _pendingActivation;
+            _pendingActivation = (message, version);
+        }
+
+        if (superseded is { } old && !ReferenceEquals(old.Message, message))
+        {
+            old.Message.Ok = false;
+            old.Message.Error = "superseded by a newer activation";
+            Reply(old.Message);
+        }
+
+        _activationSignal.Set();
+    }
+
+    private void CancelPendingActivation(long hwndValue)
+    {
+        (HostMessage Message, long Version)? canceled = null;
+
+        lock (_activationGate)
+        {
+            if (_pendingActivation is { } pending && pending.Message.Hwnd == hwndValue)
+            {
+                canceled = pending;
+                _pendingActivation = null;
+            }
+        }
+
+        if (canceled is { } work)
+        {
+            work.Message.Ok = false;
+            work.Message.Error = "canceled by a newer minimize";
+            Reply(work.Message);
+        }
+    }
+
+    private void HandleActivation(HostMessage message, long version)
+    {
+        var hwnd = new IntPtr(message.Hwnd);
+
+        if (!_activationIntents.IsLatestActivate(hwnd, version))
+        {
+            message.Ok = false;
+            message.Error = "superseded before activation";
+            Reply(message);
+            return;
+        }
+
+        if (NativeMethods.IsHungAppWindow(hwnd))
+        {
+            message.Ok = false;
+            AltTabController.Log($"host: activate 跳过（窗口未响应）0x{message.Hwnd:X}");
+            Reply(message);
+            return;
+        }
+
+        try
+        {
+            message.Ok = _host.Activate(hwnd, message.Tab);
+            AltTabController.Log(
+                $"host: activate 0x{message.Hwnd:X} tab={message.Tab} ok={message.Ok} " +
+                $"fg=0x{NativeMethods.GetForegroundWindow().ToInt64():X} {NativeMethods.LastActivateDiagnostics}");
+
+            // 激活调用卡住时用户可能已经再次点击并改成最小化。迟到的旧激活
+            // 不能把窗口重新翻出来，所以在返回后按最新意图纠正一次。
+            if (_activationIntents.ShouldUndoActivation(hwnd, version))
+            {
+                _host.Minimize(hwnd);
+                message.Ok = false;
+                message.Error = "activation superseded by minimize";
+            }
+        }
+        catch (Exception ex)
+        {
+            message.Ok = false;
+            message.Error = $"{ex.GetType().Name}: {ex.Message}";
+        }
+
+        Reply(message);
+    }
+
     /// <summary>把窗口操作放到 GUI 线程上执行并等结果（已经在该线程上时直接执行，避免自等死锁）。</summary>
     /// <summary>GUI 线程忙过这个时长，就不再往队列里塞新命令（塞进去只会让每个调用方各等 8 秒）。</summary>
     private const int GuiBusySkipMs = 1200;
@@ -413,6 +603,22 @@ internal sealed class HostRuntime : IDisposable
                 continue;
             }
 
+            if (BypassesGuiQueue(message.Cmd))
+            {
+                if (message.Cmd == HostProtocol.CmdActivate)
+                {
+                    QueueActivation(message);
+                }
+                else
+                {
+                    CancelPendingActivation(message.Hwnd);
+                    _activationIntents.MarkMinimize(new IntPtr(message.Hwnd));
+                    Handle(message);
+                }
+
+                continue;
+            }
+
             // 这几条只查前台/按键，或直接注入一次按键，不需要进入串行 GUI 队列。
             // 尤其 is_foreground 会被剪贴板面板每 300ms 查询一次，不能排在慢窗口操作后面。
             if (message.Cmd is HostProtocol.CmdIsForeground
@@ -429,6 +635,7 @@ internal sealed class HostRuntime : IDisposable
             if (message.Cmd is HostProtocol.CmdCards
                 or HostProtocol.CmdProcessCards
                 or HostProtocol.CmdRunningProcesses
+                or HostProtocol.CmdSelectedTab
                 or HostProtocol.CmdTakeover
                 or HostProtocol.CmdRestoreAll)
             {
@@ -755,6 +962,7 @@ internal sealed class HostRuntime : IDisposable
     public void Dispose()
     {
         _stop.Set();
+        _activationSignal.Set();
         _keyActions.CompleteAdding();
         _inspectionQueue.CompleteAdding();
         Close();

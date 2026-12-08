@@ -22,6 +22,8 @@ internal sealed class ClipboardController : IDisposable
 
     private IntPtr _originForeground;
 
+    internal static TimeSpan PostActivationPasteDelay => TimeSpan.Zero;
+
     /// <summary>已经释放（剪贴板功能被总开关关掉）：排队的旧动作不能再把面板弹回来。</summary>
     private volatile bool _disposed;
 
@@ -154,9 +156,9 @@ internal sealed class ClipboardController : IDisposable
         long activated = Environment.TickCount64;
         bool sent = false;
 
-        // 切前台是异步的：稍等再补 Ctrl+V。不能再用 WPF DispatcherTimer：
-        // 它在 Background 优先级上，会被面板隐藏后的布局/渲染队列饿住，日志里实测会拖到 2-3 秒。
-        await ClipboardPasteScheduler.SendAsync(TimeSpan.FromMilliseconds(120), () =>
+        // ActivateAsync 返回时宿主已经把前台和键盘焦点都交给目标窗口。
+        // 这里已经在线程池线程上，立即补 Ctrl+V，不再人为等固定时长。
+        await ClipboardPasteScheduler.SendAsync(PostActivationPasteDelay, () =>
         {
             if (_disposed) return;
             if (!_app.WindowHost.IsForegroundWindowAsync(origin).GetAwaiter().GetResult())

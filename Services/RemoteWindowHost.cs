@@ -261,11 +261,20 @@ internal sealed class RemoteWindowHost : IWindowHost
     public void Minimize(IntPtr hwnd)
         => Request(new HostMessage { Cmd = HostProtocol.CmdMinimize, Hwnd = hwnd.ToInt64() });
 
+    public Task<bool> MinimizeAsync(IntPtr hwnd)
+        => Task.Run(() =>
+        {
+            var message = new HostMessage { Cmd = HostProtocol.CmdMinimize, Hwnd = hwnd.ToInt64() };
+            return Request(message) && message.Ok;
+        });
+
     public int SelectedTab(IntPtr hwnd)
     {
         var message = new HostMessage { Cmd = HostProtocol.CmdSelectedTab, Hwnd = hwnd.ToInt64() };
         return Request(message) ? message.Value : -1;
     }
+
+    public Task<int> SelectedTabAsync(IntPtr hwnd) => Task.Run(() => SelectedTab(hwnd));
 
     public List<AltTabWindowInfo> SnapshotCards()
         => RequestCards(HostProtocol.CmdCards, IntPtr.Zero);

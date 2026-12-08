@@ -569,6 +569,67 @@ Run("runtime Explorer switch reaches watcher and shared state", () =>
     TakeoverState.Publish(Array.Empty<IntPtr>());
 });
 
+Run("dock activation and minimize bypass the blocking GUI queue", () =>
+{
+    var bypass = typeof(HostRuntime).GetMethod(
+        "BypassesGuiQueue",
+        BindingFlags.Static | BindingFlags.NonPublic)
+        ?? throw new InvalidOperationException("BypassesGuiQueue not found");
+
+    bool Check(string command)
+        => (bool)(bypass.Invoke(null, new object[] { command }) ?? false);
+
+    True("activation bypasses GUI queue", Check(HostProtocol.CmdActivate));
+    True("minimize bypasses GUI queue", Check(HostProtocol.CmdMinimize));
+    False("window cards still use GUI queue", Check(HostProtocol.CmdCards));
+});
+
+Run("window host exposes async minimize and selected-tab queries", () =>
+{
+    var minimize = typeof(IWindowHost).GetMethod("MinimizeAsync")
+        ?? throw new InvalidOperationException("MinimizeAsync not found");
+    var selectedTab = typeof(IWindowHost).GetMethod("SelectedTabAsync")
+        ?? throw new InvalidOperationException("SelectedTabAsync not found");
+
+    Equal("minimize return type", typeof(Task<bool>), minimize.ReturnType);
+    Equal("selected-tab return type", typeof(Task<int>), selectedTab.ReturnType);
+});
+
+Run("newer toggle intent invalidates a delayed activation", () =>
+{
+    var trackerType = typeof(HostRuntime).GetNestedType(
+        "ActivationIntentTracker",
+        BindingFlags.NonPublic)
+        ?? throw new InvalidOperationException("ActivationIntentTracker not found");
+    var tracker = Activator.CreateInstance(trackerType, nonPublic: true)
+        ?? throw new InvalidOperationException("ActivationIntentTracker could not be created");
+    var markActivate = trackerType.GetMethod("MarkActivate", BindingFlags.Instance | BindingFlags.NonPublic)
+        ?? throw new InvalidOperationException("MarkActivate not found");
+    var markMinimize = trackerType.GetMethod("MarkMinimize", BindingFlags.Instance | BindingFlags.NonPublic)
+        ?? throw new InvalidOperationException("MarkMinimize not found");
+    var isLatest = trackerType.GetMethod("IsLatestActivate", BindingFlags.Instance | BindingFlags.NonPublic)
+        ?? throw new InvalidOperationException("IsLatestActivate not found");
+    var shouldUndo = trackerType.GetMethod("ShouldUndoActivation", BindingFlags.Instance | BindingFlags.NonPublic)
+        ?? throw new InvalidOperationException("ShouldUndoActivation not found");
+    var hwnd = new IntPtr(0xABC);
+
+    long activation = (long)(markActivate.Invoke(tracker, new object[] { hwnd }) ?? -1L);
+    True("activation starts current", (bool)(isLatest.Invoke(tracker, new object[] { hwnd, activation }) ?? false));
+
+    _ = (long)(markActivate.Invoke(tracker, new object[] { hwnd }) ?? -1L);
+    False(
+        "newer activation does not undo the previous one",
+        (bool)(shouldUndo.Invoke(tracker, new object[] { hwnd, activation }) ?? true));
+
+    _ = (long)(markMinimize.Invoke(tracker, new object[] { hwnd }) ?? -1L);
+    False(
+        "minimize invalidates delayed activation",
+        (bool)(isLatest.Invoke(tracker, new object[] { hwnd, activation }) ?? true));
+    True(
+        "minimize requires delayed activation cleanup",
+        (bool)(shouldUndo.Invoke(tracker, new object[] { hwnd, activation }) ?? false));
+});
+
 Run("actual virtual desktop COM probe is available", () =>
 {
     RunSta(() =>
@@ -602,6 +663,17 @@ Run("post-activation paste runs off the WPF dispatcher", () =>
     True("scheduler task completed", task.Wait(1000));
     True("callback ran on thread pool", threadPool);
     True("delay was respected", elapsedMs >= 30);
+});
+
+Run("clipboard click paste has no fixed post-activation delay", () =>
+{
+    var property = typeof(ClipboardController).GetProperty(
+        "PostActivationPasteDelay",
+        BindingFlags.Static | BindingFlags.NonPublic)
+        ?? throw new InvalidOperationException("PostActivationPasteDelay not found");
+
+    var delay = property.GetValue(null) as TimeSpan?;
+    Equal("post-activation paste delay", TimeSpan.Zero, delay ?? TimeSpan.MaxValue);
 });
 
 Console.WriteLine(failures == 0 ? "PASS all issue tests" : $"FAIL {failures} issue test(s)");
